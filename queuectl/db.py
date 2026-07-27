@@ -40,3 +40,67 @@ def get_connection(db_path=None):
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+# ---------------------------------------------------------------------------
+# Schema initialisation
+# ---------------------------------------------------------------------------
+
+CREATE_JOBS = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id          TEXT PRIMARY KEY,
+    command     TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'pending',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    locked_by   TEXT,
+    next_retry_at TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+"""
+
+CREATE_WORKERS = """
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id      TEXT PRIMARY KEY,
+    pid            INTEGER NOT NULL,
+    last_heartbeat TEXT NOT NULL,
+    started_at     TEXT NOT NULL
+);
+"""
+
+CREATE_CONFIG = """
+CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+DEFAULT_CONFIG = {
+    "max-retries": "3",
+    "backoff-base": "2",
+}
+
+
+def init_db(db_path=None):
+    """Create all tables and seed default config values if not present."""
+    conn = get_connection(db_path)
+    with conn:
+        conn.execute(CREATE_JOBS)
+        conn.execute(CREATE_WORKERS)
+        conn.execute(CREATE_CONFIG)
+        for key, value in DEFAULT_CONFIG.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# Timestamp helpers
+# ---------------------------------------------------------------------------
+
+def now_iso():
+    """Return current UTC time as an ISO 8601 string."""
+    return datetime.now(timezone.utc).isoformat()
