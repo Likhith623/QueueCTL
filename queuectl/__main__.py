@@ -138,19 +138,80 @@ def cmd_status(args):
 
 
 # ---------------------------------------------------------------------------
-# Stubs — filled in next commit
+# config
 # ---------------------------------------------------------------------------
 
 def cmd_config(args):
-    raise NotImplementedError("config command coming in next commit")
+    conn = get_conn()
 
+    if args.config_cmd == "set":
+        if args.key not in VALID_CONFIG_KEYS:
+            print(
+                f"error: unknown config key '{args.key}'. valid: {', '.join(sorted(VALID_CONFIG_KEYS))}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        try:
+            if args.key == "max-retries":
+                int(args.value)
+            elif args.key == "backoff-base":
+                float(args.value)
+        except ValueError:
+            print(f"error: invalid value '{args.value}' for '{args.key}'", file=sys.stderr)
+            sys.exit(1)
+        _db.set_config(conn, args.key, args.value)
+        print(f"config set: {args.key} = {args.value}")
+
+    elif args.config_cmd == "get":
+        val = _db.get_config(conn, args.key)
+        if val is None:
+            print(f"error: unknown config key '{args.key}'", file=sys.stderr)
+            sys.exit(1)
+        print(val)
+
+    elif args.config_cmd == "list":
+        cfg = _db.get_all_config(conn)
+        if args.json:
+            print(json.dumps(cfg))
+        else:
+            for k, v in sorted(cfg.items()):
+                print(f"  {k} = {v}")
+
+
+# ---------------------------------------------------------------------------
+# dlq
+# ---------------------------------------------------------------------------
 
 def cmd_dlq(args):
-    raise NotImplementedError("dlq command coming in next commit")
+    conn = get_conn()
 
+    if args.dlq_cmd == "list":
+        jobs = _db.get_jobs_by_state(conn, "dead")
+        if args.json:
+            print(json.dumps(jobs))
+        else:
+            if not jobs:
+                print("dlq is empty")
+                return
+            for j in jobs:
+                print(f"{j['id']:20s}  attempts={j['attempts']}  {j['command'][:60]}")
+
+    elif args.dlq_cmd == "retry":
+        ok = _db.dlq_retry_job(conn, args.id)
+        if ok:
+            print(f"job '{args.id}' reset to pending with attempts=0")
+        else:
+            print(f"error: job '{args.id}' not found or not in 'dead' state", file=sys.stderr)
+            sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# worker
+# ---------------------------------------------------------------------------
 
 def cmd_worker(args):
-    raise NotImplementedError("worker command coming in next commit")
+    from queuectl.worker import handle_worker_command
+    handle_worker_command(args)
 
 
 # ---------------------------------------------------------------------------
@@ -177,27 +238,33 @@ def build_parser():
     p_status = sub.add_parser("status", help="show job counts by state")
     p_status.add_argument("--json", action="store_true", help="output as json")
 
-    # --- config (stub) ---
+    # --- config ---
     p_cfg = sub.add_parser("config", help="manage configuration")
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
-    p_cfg_set = cfg_sub.add_parser("set")
-    p_cfg_set.add_argument("key")
+    p_cfg_set = cfg_sub.add_parser("set", help="set a config value")
+    p_cfg_set.add_argument("key", choices=sorted(VALID_CONFIG_KEYS))
     p_cfg_set.add_argument("value")
-    cfg_sub.add_parser("list").add_argument("--json", action="store_true")
-    cfg_sub.add_parser("get").add_argument("key")
+    p_cfg_get = cfg_sub.add_parser("get", help="get a config value")
+    p_cfg_get.add_argument("key")
+    p_cfg_list = cfg_sub.add_parser("list", help="list all config values")
+    p_cfg_list.add_argument("--json", action="store_true")
 
-    # --- dlq (stub) ---
+    # --- dlq ---
     p_dlq = sub.add_parser("dlq", help="dead-letter queue operations")
     dlq_sub = p_dlq.add_subparsers(dest="dlq_cmd", required=True)
-    dlq_sub.add_parser("list").add_argument("--json", action="store_true")
-    dlq_sub.add_parser("retry").add_argument("id")
+    p_dlq_list = dlq_sub.add_parser("list", help="list dead jobs")
+    p_dlq_list.add_argument("--json", action="store_true")
+    p_dlq_retry = dlq_sub.add_parser("retry", help="re-enqueue a dead job")
+    p_dlq_retry.add_argument("id", help="job id to retry")
 
-    # --- worker (stub) ---
+    # --- worker ---
     p_worker = sub.add_parser("worker", help="manage workers")
     worker_sub = p_worker.add_subparsers(dest="worker_cmd", required=True)
-    p_w_start = worker_sub.add_parser("start")
-    p_w_start.add_argument("--count", type=int, default=1)
-    worker_sub.add_parser("stop")
+    p_w_start = worker_sub.add_parser("start", help="start a worker process")
+    p_w_start.add_argument(
+        "--count", type=int, default=1, help="number of worker processes to start (default 1)"
+    )
+    worker_sub.add_parser("stop", help="stop all running workers")
 
     return parser
 
