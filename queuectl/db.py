@@ -104,3 +104,82 @@ def init_db(db_path=None):
 def now_iso():
     """Return current UTC time as an ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Job CRUD
+# ---------------------------------------------------------------------------
+
+def insert_job(conn, job_id, command, max_retries=None):
+    """Insert a new job with state='pending'. Returns the job row."""
+    if max_retries is None:
+        max_retries = int(get_config(conn, "max-retries"))
+    now = now_iso()
+    conn.execute(
+        """
+        INSERT INTO jobs (id, command, state, attempts, max_retries,
+                          locked_by, next_retry_at, created_at, updated_at)
+        VALUES (?, ?, 'pending', 0, ?, NULL, NULL, ?, ?)
+        """,
+        (job_id, command, max_retries, now, now),
+    )
+    return get_job(conn, job_id)
+
+
+def get_job(conn, job_id):
+    """Return a single job row dict or None."""
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_jobs_by_state(conn, state=None):
+    """Return list of job dicts, optionally filtered by state."""
+    if state:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE state = ? ORDER BY created_at", (state,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_by_state(conn):
+    """Return a dict of {state: count} for all states."""
+    rows = conn.execute(
+        "SELECT state, COUNT(*) as cnt FROM jobs GROUP BY state"
+    ).fetchall()
+    return {r["state"]: r["cnt"] for r in rows}
+
+
+def count_active_workers(conn):
+    """Return number of rows in the workers table."""
+    row = conn.execute("SELECT COUNT(*) as cnt FROM workers").fetchone()
+    return row["cnt"]
+
+
+# ---------------------------------------------------------------------------
+# Config (placed here so insert_job can call get_config)
+# ---------------------------------------------------------------------------
+
+def get_config(conn, key):
+    """Return the string value for a config key, or the default if not set."""
+    row = conn.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+    if row:
+        return row["value"]
+    return DEFAULT_CONFIG.get(key)
+
+
+def set_config(conn, key, value):
+    """Upsert a config key-value pair."""
+    conn.execute(
+        "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+        (key, str(value)),
+    )
+
+
+def get_all_config(conn):
+    """Return all config key-value pairs as a dict."""
+    rows = conn.execute("SELECT key, value FROM config").fetchall()
+    return {r["key"]: r["value"] for r in rows}
