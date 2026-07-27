@@ -301,3 +301,70 @@ def dlq_retry_job(conn, job_id):
         (now, job_id),
     ).fetchone()
     return result is not None
+
+
+# ---------------------------------------------------------------------------
+# Worker registry
+# ---------------------------------------------------------------------------
+
+def register_worker(conn, worker_id, pid):
+    """Insert a worker row when a worker starts up."""
+    now = now_iso()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO workers (worker_id, pid, last_heartbeat, started_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (worker_id, pid, now, now),
+    )
+
+
+def update_heartbeat(conn, worker_id):
+    """Update the heartbeat timestamp for a running worker."""
+    conn.execute(
+        "UPDATE workers SET last_heartbeat=? WHERE worker_id=?",
+        (now_iso(), worker_id),
+    )
+
+
+def deregister_worker(conn, worker_id):
+    """Remove a worker row when the worker shuts down cleanly."""
+    conn.execute("DELETE FROM workers WHERE worker_id=?", (worker_id,))
+
+
+def get_all_workers(conn):
+    """Return all worker rows as dicts."""
+    rows = conn.execute("SELECT * FROM workers").fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Orphan recovery
+# ---------------------------------------------------------------------------
+
+def reset_orphaned_jobs(conn, stale_seconds=15):
+    """
+    Find jobs that are 'processing' but whose worker's last heartbeat is
+    older than stale_seconds, and reset them to 'pending'.
+
+    Worst-case math (from DECISIONS.md Q2):
+      heartbeat interval = 5s
+      stale threshold    = 15s  (3x the heartbeat interval)
+      scan interval      = 1.5s
+      worst-case total   ~= 15 + 1.5 + 1.5 = ~18-20s  (well inside 60s requirement)
+    """
+    now = now_iso()
+    result = conn.execute(
+        """
+        UPDATE jobs
+        SET state='pending', locked_by=NULL, updated_at=?
+        WHERE state='processing'
+          AND locked_by IN (
+              SELECT worker_id FROM workers
+              WHERE (julianday(?) - julianday(last_heartbeat)) * 86400 > ?
+          )
+        RETURNING id
+        """,
+        (now, now, stale_seconds),
+    ).fetchall()
+    return [r["id"] for r in result]
