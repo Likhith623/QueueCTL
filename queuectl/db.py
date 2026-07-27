@@ -183,3 +183,46 @@ def get_all_config(conn):
     """Return all config key-value pairs as a dict."""
     rows = conn.execute("SELECT key, value FROM config").fetchall()
     return {r["key"]: r["value"] for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# Atomic claim — the heart of the system
+# ---------------------------------------------------------------------------
+
+def claim_job(conn, worker_id):
+    """
+    Atomically claim the next available job for a given worker.
+
+    Uses BEGIN IMMEDIATE to take a write lock before the SELECT runs.
+    This ensures no two processes can claim the same job, even if they
+    execute this code concurrently — a Python threading.Lock() would NOT
+    protect against a second `queuectl worker start` in another terminal,
+    since that is a separate OS process with its own memory.
+
+    Returns the claimed job as a dict, or None if no job is available.
+    """
+    now = now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            """
+            UPDATE jobs
+            SET state = 'processing',
+                locked_by = ?,
+                updated_at = ?
+            WHERE id = (
+                SELECT id FROM jobs
+                WHERE state = 'pending'
+                   OR (state = 'failed' AND next_retry_at <= ?)
+                ORDER BY created_at
+                LIMIT 1
+            )
+            RETURNING *
+            """,
+            (worker_id, now, now),
+        ).fetchone()
+        conn.execute("COMMIT")
+        return dict(row) if row else None
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
