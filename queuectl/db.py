@@ -226,3 +226,78 @@ def claim_job(conn, worker_id):
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# ---------------------------------------------------------------------------
+# Job state transitions
+# ---------------------------------------------------------------------------
+
+def mark_completed(conn, job_id):
+    """Mark a job as completed."""
+    conn.execute(
+        "UPDATE jobs SET state='completed', locked_by=NULL, updated_at=? WHERE id=?",
+        (now_iso(), job_id),
+    )
+
+
+def mark_failed_or_dead(conn, job_id, backoff_base=None):
+    """
+    After a failed execution:
+      - Increment attempts.
+      - If attempts < max_retries: state='failed', set next_retry_at.
+      - If attempts >= max_retries: state='dead'.
+    Returns the new state.
+    """
+    if backoff_base is None:
+        backoff_base = float(get_config(conn, "backoff-base"))
+
+    now = now_iso()
+    job = get_job(conn, job_id)
+    new_attempts = job["attempts"] + 1
+
+    if new_attempts < job["max_retries"]:
+        # Exponential backoff: backoff_base ** new_attempts seconds
+        delay_seconds = backoff_base ** new_attempts
+        from datetime import timedelta
+        next_retry = (
+            datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+        ).isoformat()
+        conn.execute(
+            """
+            UPDATE jobs
+            SET state='failed', attempts=?, next_retry_at=?, locked_by=NULL, updated_at=?
+            WHERE id=?
+            """,
+            (new_attempts, next_retry, now, job_id),
+        )
+        return "failed"
+    else:
+        conn.execute(
+            """
+            UPDATE jobs
+            SET state='dead', attempts=?, next_retry_at=NULL, locked_by=NULL, updated_at=?
+            WHERE id=?
+            """,
+            (new_attempts, now, job_id),
+        )
+        return "dead"
+
+
+def dlq_retry_job(conn, job_id):
+    """
+    Reset a dead job back to pending with attempts=0.
+    Justification: a dead job re-entering the queue should get a full fresh
+    set of retries; otherwise dlq retry is useless if the first retry fails.
+    """
+    now = now_iso()
+    result = conn.execute(
+        """
+        UPDATE jobs
+        SET state='pending', attempts=0, next_retry_at=NULL,
+            locked_by=NULL, updated_at=?
+        WHERE id=? AND state='dead'
+        RETURNING id
+        """,
+        (now, job_id),
+    ).fetchone()
+    return result is not None
