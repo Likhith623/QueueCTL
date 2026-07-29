@@ -648,6 +648,105 @@ Only one line in `claim_job` changes: `ORDER BY created_at` → `ORDER BY priori
 
 ---
 
+## ☁️ Cloud Run Deployment
+
+QueueCTL ships a Flask web dashboard (`app.py`) that wraps the queue in an HTTP API so anyone can view and manage jobs through a browser. It is deployed to [Google Cloud Run](https://cloud.google.com/run) via GitHub Actions.
+
+### Architecture on Cloud Run
+
+```
+Browser → Cloud Run (us-central1)
+            └── gunicorn (1 worker, 4 threads)
+                  ├── Flask HTTP server  ← handles /api/* and /
+                  ├── Background worker thread  ← processes jobs continuously
+                  └── SQLite /app/queuectl.db   ← ephemeral per-revision
+```
+
+> [!IMPORTANT]
+> **`--max-instances=1` is mandatory.** Cloud Run can spin up multiple container replicas, each with their own ephemeral filesystem. Multiple instances would each have a separate, divergent SQLite file. The single-instance constraint keeps one authoritative database. For a production system, replace SQLite with Cloud SQL (PostgreSQL).
+
+> [!NOTE]
+> **SQLite is ephemeral on Cloud Run.** Data survives container restarts within the same revision but is wiped on new deploys (new container image). This is acceptable for an assignment demo. A persistent disk mount (Cloud Filestore via NFS) or Cloud SQL would fix this for production.
+
+---
+
+### One-time GCP Setup
+
+Run this **once** from your local machine (requires `gcloud` CLI + project owner rights):
+
+```bash
+chmod +x setup-gcp.sh
+./setup-gcp.sh
+```
+
+This script:
+1. Enables `run.googleapis.com`, `artifactregistry.googleapis.com`, `cloudbuild.googleapis.com`
+2. Creates the Artifact Registry Docker repo `queuectl` in `us-central1`
+3. Grants the deployment service account these IAM roles:
+
+| Role | Purpose |
+|---|---|
+| `roles/run.admin` | Deploy and manage Cloud Run services |
+| `roles/artifactregistry.admin` | Push Docker images to Artifact Registry |
+| `roles/iam.serviceAccountUser` | Act as service account during deployment |
+| `roles/storage.objectAdmin` | Docker push staging bucket access |
+| `roles/run.viewer` | Read deployed service URL |
+
+---
+
+### Add GitHub Secret
+
+1. Go to your GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**
+2. Name: **`GCP_SA_KEY`**
+3. Value: paste the **full contents** of your service account JSON key file
+
+> [!CAUTION]
+> Never commit the JSON key file to the repository. The `.gitignore` already excludes `*.json` files.
+
+---
+
+### CI/CD Pipeline (`.github/workflows/deploy.yml`)
+
+Every push to `main` triggers:
+
+```mermaid
+flowchart LR
+    A[git push main] --> B[Checkout code]
+    B --> C[Auth to GCP\ngoogle-github-actions/auth]
+    C --> D[docker build\ntag with git SHA + latest]
+    D --> E[docker push\nto Artifact Registry]
+    E --> F[gcloud run deploy\n--max-instances 1\n--allow-unauthenticated]
+    F --> G[Print live URL ✅]
+```
+
+The deployed image is tagged with both `<git-sha>` (for traceability) and `latest` (for easy rollback via `gcloud run deploy --image .../latest`).
+
+---
+
+### Local Docker Test
+
+Before pushing, verify the container works locally:
+
+```bash
+docker build -t queuectl .
+docker run -p 8080:8080 queuectl
+# Dashboard → http://localhost:8080
+```
+
+### Web Dashboard Features
+
+| Route | Description |
+|---|---|
+| `GET /` | Live dashboard — job stats, job list with state filter, enqueue form, DLQ panel |
+| `GET /api/status` | JSON — job counts by state + active worker count |
+| `GET /api/jobs?state=<state>` | JSON — job list (all or filtered) |
+| `POST /api/enqueue` | JSON body `{"id":"…","command":"…","max_retries":3}` |
+| `POST /api/dlq/retry/<id>` | Re-enqueue a dead job |
+| `POST /api/config` | JSON body `{"key":"backoff-base","value":"2"}` |
+| `GET /health` | Cloud Run health check |
+
+---
+
 ## Project Structure
 
 ```
@@ -660,6 +759,13 @@ QueueCTL/
 ├── tests/
 │   ├── conftest.py        # pytest fixtures (fresh DB per test, shell helpers)
 │   └── test_scenarios.py  # 5 black-box scenario tests
+├── app.py                 # Flask web dashboard + background worker thread
+├── Dockerfile             # python:3.11-slim, gunicorn --workers 1 --threads 4
+├── .dockerignore          # excludes .venv, __pycache__, .git, *.db
+├── requirements.txt       # flask, gunicorn
+├── setup-gcp.sh           # one-shot GCP API + IAM setup script
+├── .github/workflows/
+│   └── deploy.yml         # GitHub Actions CI/CD → Cloud Run
 ├── DECISIONS.md           # Design rationale (5 required questions answered)
 ├── Makefile               # make install / make test
 └── README.md              # This file
@@ -670,6 +776,6 @@ QueueCTL/
 <div align="center">
 
 Built for the **QueueCTL Backend Developer Internship Assignment**  
-Python · SQLite · `multiprocessing` · `subprocess` · No external dependencies
+Python · SQLite · `multiprocessing` · `subprocess` · Flask · Cloud Run
 
 </div>

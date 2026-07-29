@@ -5,3 +5,12 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+
+# ── GCP service account key files — NEVER commit these ──
+*.json
+!package.json
+!package-lock.json
+
+# ── Local env overrides ──
+.env
+.env.*

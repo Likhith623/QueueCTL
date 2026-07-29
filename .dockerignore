@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+.git/
+.gitignore
+.pytest_cache/
+tests/
+build_plan.txt
+*.md
+.agents/

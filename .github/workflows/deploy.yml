@@ -1,0 +1,110 @@
+name: Deploy to Cloud Run
+
+# ──────────────────────────────────────────────────────────────────────────
+# Triggers
+# ──────────────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # allow manual run from GitHub UI
+
+# ──────────────────────────────────────────────────────────────────────────
+# Fixed values — change REGION if you prefer a closer GCP region
+# ──────────────────────────────────────────────────────────────────────────
+env:
+  PROJECT_ID:  internships-api-keys
+  REGION:      us-central1
+  SERVICE:     queuectl
+  # Artifact Registry repo name (created once by setup-gcp.sh)
+  AR_REPO:     queuectl
+  # Full image path
+  IMAGE:       us-central1-docker.pkg.dev/internships-api-keys/queuectl/queuectl
+
+jobs:
+  deploy:
+    name: Build & Deploy
+    runs-on: ubuntu-latest
+
+    # Required for google-github-actions/auth with Workload Identity Federation
+    # (or service account key — we use the key approach here)
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      # ── 1. Source code ──────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 2. GCP authentication ───────────────────────────────────────────
+      # The secret GCP_SA_KEY must be set in:
+      #   GitHub repo → Settings → Secrets and variables → Actions → New repository secret
+      # Its value is the full JSON content of the service-account key file.
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # ── 3. gcloud SDK ───────────────────────────────────────────────────
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      # ── 4. Configure Docker for Artifact Registry ───────────────────────
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      # ── 5. Build Docker image ────────────────────────────────────────────
+      # Tag with the git SHA for traceability + "latest" for easy rollback.
+      - name: Build Docker image
+        run: |
+          docker build \
+            --tag ${{ env.IMAGE }}:${{ github.sha }} \
+            --tag ${{ env.IMAGE }}:latest \
+            .
+
+      # ── 6. Push to Artifact Registry ─────────────────────────────────────
+      - name: Push to Artifact Registry
+        run: |
+          docker push ${{ env.IMAGE }}:${{ github.sha }}
+          docker push ${{ env.IMAGE }}:latest
+
+      # ── 7. Deploy to Cloud Run ────────────────────────────────────────────
+      # Key flags explained:
+      #   --max-instances 1   SQLite cannot be safely shared across multiple
+      #                       Cloud Run instances (each has its own filesystem).
+      #                       One instance is sufficient for a demo queue.
+      #   --allow-unauthenticated  Make the dashboard publicly accessible.
+      #   --cpu 1             Standard allocation for a single worker.
+      #   --memory 512Mi      Comfortable for Python + SQLite workloads.
+      #   --timeout 300       Allows long-running job commands without HTTP timeout.
+      #   --concurrency 80    gunicorn threads handle up to 80 concurrent requests.
+      #   --set-env-vars      Explicitly set the DB path inside the container.
+      - name: Deploy to Cloud Run
+        id: deploy
+        run: |
+          gcloud run deploy ${{ env.SERVICE }} \
+            --image ${{ env.IMAGE }}:${{ github.sha }} \
+            --region ${{ env.REGION }} \
+            --platform managed \
+            --allow-unauthenticated \
+            --max-instances 1 \
+            --min-instances 0 \
+            --cpu 1 \
+            --memory 512Mi \
+            --timeout 300 \
+            --concurrency 80 \
+            --set-env-vars "QUEUECTL_DB=/app/queuectl.db" \
+            --port 8080 \
+            --quiet
+
+      # ── 8. Print the live URL ─────────────────────────────────────────────
+      - name: Show deployed URL
+        run: |
+          URL=$(gcloud run services describe ${{ env.SERVICE }} \
+            --region ${{ env.REGION }} \
+            --format 'value(status.url)')
+          echo "✅ QueueCTL deployed → $URL"
+          echo "url=$URL" >> $GITHUB_OUTPUT
